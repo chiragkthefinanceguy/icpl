@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ICPL 40-player live test</title><style>
+*{box-sizing:border-box}body{background:#0b1424;color:#ecf4ff;font:16px system-ui,sans-serif;margin:0;padding:24px}main{max-width:960px;margin:auto}h1{font-size:32px;margin:12px 0}p{line-height:1.55;color:#b9c9dc}section{padding:20px;background:#142238;border:1px solid #314861;border-radius:12px;margin:16px 0}label{display:block;margin:12px 0}input[type=password]{width:100%;max-width:460px;padding:12px;border:1px solid #48637b;background:#0b1424;color:white;border-radius:7px;font:inherit}button{padding:12px 18px;background:#6ce4ca;color:#102638;border:0;border-radius:8px;font-weight:bold;font-size:16px;cursor:pointer;margin:8px 8px 8px 0}button:disabled{opacity:.4;cursor:not-allowed}progress{width:100%;height:20px;accent-color:#6ce4ca}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.metric{padding:12px;background:#0b1424;border-radius:8px}.metric b{font-size:25px;display:block}small{color:#b9c9dc}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;font-size:13px;line-height:1.5;background:#0b1424;padding:15px} .warn{color:#ffd07b}.ok{color:#6ce4ca}.err{color:#ff9999}
+</style></head><body><main><h1>ICPL | 40-player live API test</h1><p>Runs 40 virtual students and 1,200 timed question submissions against the real Supabase database. This is an API load test from one browser, not a test of 40 physical devices.</p><section><label>Quiz host password<br><input id="password" type="password" autocomplete="off"></label><label><input id="permission" type="checkbox"> I confirm there is no real competition in progress. If a waiting or unfinished batch already contains participants, close that batch and preserve its records before opening a separate test batch.</label><p class="warn">Do not run during the actual event. Test students have fictional contact details. No records are deleted. Test results are kept in a separate batch. Your password is held only in this page's memory and sent to your configured Supabase RPC.</p><button id="run">Run 40-player test</button><button id="download" disabled>Download test report</button><button id="fresh" disabled>Open fresh event batch</button></section><section><h2 id="status">Ready</h2><progress id="progress" value="0" max="1200"></progress><div class="metrics"><div class="metric"><b id="registered">0</b><small>Registered / 40</small></div><div class="metric"><b id="submitted">0</b><small>Accepted / 1,200</small></div><div class="metric"><b id="finished">0</b><small>Finished / 40</small></div><div class="metric"><b id="p95">–</b><small>Answer p95</small></div></div><pre id="log"></pre></section><p><a style="color:#6ce4ca" href="./?host=1">Return to host dashboard</a></p></main><script src="config.js"></script><script>
+"use strict";
+const $=id=>document.getElementById(id),cfg=window.ICPL_CONFIG||{}, N=40,Q=30;
+let key="",round=null,runId="",running=false,accepted=0,finished=0,registrations=0,report=null,pollTimer=null,pollInFlight=null,logs=[],metrics=[],failures=[],players=[],observedPhase=[],maxDeadline=0,duplicatePassed=false;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function log(s){const line=new Date().toLocaleTimeString()+" | "+s;logs.push(line);$("log").textContent=logs.join("\n");$("log").scrollTop=$("log").scrollHeight;}
+function fail(s){failures.push(s);log("FAIL: "+s);}
+function assert(c,s){if(!c)throw Error(s)}
+function percentile(a,p){if(!a.length)return null;const b=[...a].sort((x,y)=>x-y);return Math.round(b[Math.max(0,Math.ceil(p*b.length)-1)])}
+function update(){ $("registered").textContent=registrations;$("submitted").textContent=accepted;$("finished").textContent=finished;$("progress").value=accepted;const a=metrics.filter(m=>m.action==="answer"&&m.ok).map(m=>m.ms);$("p95").textContent=a.length?percentile(a,.95)+" ms":"–";}
+async function rpc(action,data={},token="",admin=false){
+const start=performance.now(),ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),12000);let ok=false;
+try{const r=await fetch(cfg.url.replace(/\/$/,"")+"/rest/v1/rpc/icpl",{method:"POST",headers:{apikey:cfg.key,"Content-Type":"application/json",...(cfg.key.startsWith("ey")?{Authorization:"Bearer "+cfg.key}:{})},body:JSON.stringify({p_action:action,p_token:token,p_key:admin?key:"",p_data:data}),signal:ctrl.signal});let d=await r.json();if(!r.ok)throw Error(d.message||"HTTP "+r.status);ok=true;return d}finally{clearTimeout(timer);metrics.push({action,ok,ms:Math.round(performance.now()-start)})}}
+function host(){return rpc("host",{},"",true)}
+function checkState(a,p){assert(a.round===round,"Unexpected batch");assert(Number.isInteger(a.idx)&&a.idx>=0&&a.idx<=Q,"Invalid question index");assert(a.score===100*a.correct-25*a.wrong,"Score arithmetic mismatch");assert(a.correct+a.wrong<=a.idx,"Answer counts exceed progress");if(a.phase==="playing"){assert(Array.isArray(a.options)&&a.options.length===4,"Invalid question options");assert(typeof a.question==="string"&&a.question.length>0,"Missing question");const t=a.deadline-a.now;maxDeadline=Math.max(maxDeadline,t);assert(t<=20000,"Server deadline exceeds 20 seconds");}p.state=a}
+async function poll(){try{const h=await host();if(h.round!==round){fail("Another batch was opened during test");return}if(!observedPhase.includes(h.phase)){observedPhase.push(h.phase);log("Host observed: "+h.phase+" ("+h.done+"/"+h.count+")")}}catch(e){fail("Host poll: "+e.message)}}
+function startPoll(){pollTimer=setInterval(()=>{if(!pollInFlight)pollInFlight=poll().finally(()=>{pollInFlight=null})},1000)}
+async function batch(items,fn){const rs=await Promise.allSettled(items.map(fn));let errors=0;for(let i=0;i<rs.length;i++){if(rs[i].status==="rejected"){errors++;fail("Player "+(items[i].i+1)+": "+rs[i].reason.message)}}if(errors)throw Error(errors+" player requests failed; test stopped to avoid misleading results")}
+async function run(){
+if(running)return;running=true;$("run").disabled=true;$("fresh").disabled=true;$("download").disabled=true;logs=[];metrics=[];failures=[];players=[];observedPhase=[];accepted=finished=registrations=maxDeadline=0;duplicatePassed=false;round=null;report=null;runId=Date.now().toString(36);key=$("password").value;$("password").value="";update();let final=null;
+try{
+assert(cfg.url&&cfg.key,"Missing configuration");assert(key.length>=20,"Enter the host password");assert($("permission").checked,"Confirm this is a test, not a real event");
+$("status").textContent="Preparing separate test batch";
+let h=await host();
+assert(h.phase!=="playing"&&h.phase!=="countdown","A competition is in progress. Finish it before testing.");
+if(h.phase==="waiting"&&h.count===0){log("Using empty batch "+h.round+" exclusively for this test.")}
+else{if(h.phase!=="finished"){await rpc("stop",{},"",true);log("Closed previous waiting batch; retained its records.")}await rpc("new",{},"",true);h=await host()}
+assert(h.phase==="waiting"&&h.count===0,"Test batch is not empty");round=h.round;log("Dedicated load test batch "+round);const code=h.code;
+players=Array.from({length:N},(_,i)=>({i,name:"LOADTEST "+runId+" "+String(i+1).padStart(2,"0"),token:"",state:null}));
+$("status").textContent="Registering 40 simultaneously";
+const phoneBase=1000000000+(Date.now()%8000000)*100;
+await batch(players,async p=>{const r=await rpc("register",{code,name:p.name,school:"Fictional Load Test School",email:"icpl-"+runId+"-"+p.i+"@example.invalid",phone:String(phoneBase+p.i),permission:true,consent:false});assert(r.token,"Missing player token");p.token=r.token;registrations++;update()});
+h=await host();assert(h.count===N&&h.board.every(x=>x.name.startsWith("LOADTEST "+runId)),"Unexpected or missing registrations; do not start");assert(new Set(players.map(p=>p.token)).size===N,"Duplicate player tokens");log("40 unique registrations confirmed.");
+await rpc("start",{},"",true);h=await host();assert(h.count===N&&h.start!=null,"Host did not start the batch");startPoll();$("status").textContent="Common countdown";
+await batch(players,async p=>{let a=await rpc("state",{},p.token);assert(a.start===h.start,"Start timestamp mismatch");if(a.phase==="countdown"){await sleep(Math.max(0,a.start-a.now)+200);a=await rpc("state",{},p.token)}checkState(a,p);assert(a.phase==="playing"&&a.idx===0,"First question did not open correctly")});
+log("All 40 players received the same start timestamp.");
+$("status").textContent="Testing 20-second timeout on question 1";
+await sleep(Math.max(...players.map(p=>p.state.deadline-p.state.now),0)+350);
+for(let i=0;i<Q;i++){
+$("status").textContent="Submitting question "+(i+1)+" / 30";
+await batch(players,async p=>{const before=p.state;assert(before.idx===i,"Unexpected starting index "+before.idx+"; expected "+i);const choice=i===0?-1:((i+p.i)%7===0?-2:(i+p.i)%4);
+if(i!==0)await sleep((p.i*29+i*43)%350);
+let a=await rpc("answer",{idx:i,choice},p.token);if(i===0&&a.idx===i){await sleep(Math.max(150,a.deadline-a.now+100));a=await rpc("answer",{idx:i,choice},p.token)}
+checkState(a,p);assert(a.idx===i+1,"Expected exactly one question advance; got "+a.idx);
+const dc=a.correct-before.correct,dw=a.wrong-before.wrong,ds=a.score-before.score;
+if(choice<0)assert(dc===0&&dw===0&&ds===0,"Skip/timeout changed marks");else assert((dc===1&&dw===0&&ds===100)||(dc===0&&dw===1&&ds===-25),"Answer did not receive expected mark increment");
+accepted++;if(a.idx===Q)finished++;update();
+if(i===1&&p.i===0){const again=await rpc("answer",{idx:i,choice},p.token);assert(again.idx===a.idx&&again.score===a.score&&again.correct===a.correct&&again.wrong===a.wrong,"Duplicate submission changed progress or score");checkState(again,p);duplicatePassed=true;}
+});
+if((i+1)%5===0||i===0)log("Question "+(i+1)+": "+accepted+" accepted submissions.");
+}
+final=await host();assert(final.round===round&&final.count===N&&final.done===N&&final.phase==="finished","Final host state is not 40/40 finished");
+const board=final.board;assert(board.length===N,"Final board size mismatch");for(let i=0;i<N;i++){const x=board[i],p=players.find(p=>p.name===x.name);assert(p&&x.score===p.state.score&&x.correct===p.state.correct&&x.wrong===p.state.wrong&&x.progress===Q,"Final leaderboard mismatch");if(i){const prev=board[i-1],tied=x.score===prev.score&&x.time_ms===prev.time_ms;assert(prev.score>x.score||(prev.score===x.score&&prev.time_ms<=x.time_ms),"Leaderboard sorting incorrect");assert(x.rank===(tied?prev.rank:i+1),"Incorrect rank/tie treatment")}else assert(x.rank===1,"First rank missing")}
+assert(duplicatePassed,"Duplicate submission check missing");assert(accepted===1200&&finished===40,"Incomplete submissions");
+log("PASS: 40/40 finished, 1,200/1,200 accepted, score arithmetic, skip/timeout, duplicate protection and final ranking verified.");
+}catch(e){fail(e.message)}finally{
+clearInterval(pollTimer);if(pollInFlight)await pollInFlight;running=false;const answer=metrics.filter(m=>m.action==="answer"&&m.ok).map(m=>m.ms),registration=metrics.filter(m=>m.action==="register"&&m.ok).map(m=>m.ms),failedRequests=metrics.filter(m=>!m.ok).length;
+const pass=failures.length===0&&failedRequests===0&&accepted===1200&&finished===40;
+report={testId:runId,batch:round,pass,registrations,accepted,finished,failedRequests,answerLatencyMs:{p50:percentile(answer,.5),p95:percentile(answer,.95),max:answer.length?Math.max(...answer):null},registrationLatencyMs:{p95:percentile(registration,.95)},maximumObservedRemainingMs:maxDeadline,duplicatePassed,hostPhases:observedPhase,failures,notes:"Single-browser API test; not 40 actual devices or full UI/realtime rendering.",logs};$("status").textContent=pass?"PASS — backend load test complete":"FAIL / INCOMPLETE — review log";$("status").className=pass?"ok":"err";log(JSON.stringify({...report,logs:undefined},null,2));$("download").disabled=false;$("run").disabled=false;$("fresh").disabled=!(pass&&round);update();
+}}
+$("run").onclick=run;$("download").onclick=()=>{if(!report)return;const u=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=u;a.download="ICPL-load-test-"+runId+".json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};
+$("fresh").onclick=async()=>{if(running||!report?.pass||!confirm("Create an empty event batch? Test records will be retained in their separate batch."))return;try{const h=await host();assert(h.round===round&&h.phase==="finished","Test batch is no longer the current finished round");await rpc("new",{},"",true);const n=await host();assert(n.phase==="waiting"&&n.count===0,"New round not empty");log("Fresh event batch "+n.round+" ready.");$("fresh").disabled=true;key=""}catch(e){log("Could not create batch: "+e.message)}};
+</script></body></html>
